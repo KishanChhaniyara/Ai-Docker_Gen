@@ -45,12 +45,29 @@ DETECTION_FILES = [
     ("*.csproj", "dotnet"),
 ]
 
+# Small dependency/build files worth showing the model so the Dockerfile matches the project.
+CONTEXT_FILES = [pattern for pattern, _ in DETECTION_FILES] + ["package-lock.json", "go.sum", ".dockerignore"]
+MAX_CONTEXT_CHARS = 8000
+
 
 def detect_language(project_dir: Path) -> str | None:
     for pattern, language in DETECTION_FILES:
         if any(project_dir.glob(pattern)):
             return language
     return None
+
+
+def project_context(project_dir: Path | None) -> str:
+    """Return the contents of the project's manifest files, skipping large ones like lockfiles."""
+    if not project_dir:
+        return ""
+    sections = []
+    for pattern in CONTEXT_FILES:
+        for path in sorted(project_dir.glob(pattern)):
+            text = path.read_text(errors="replace")
+            if len(text) <= MAX_CONTEXT_CHARS:
+                sections.append(f'<file path="{path.name}">\n{text}\n</file>')
+    return "\n".join(sections)
 
 
 def ensure_model(model: str) -> None:
@@ -69,7 +86,7 @@ def ensure_model(model: str) -> None:
     print()
 
 
-def build_prompt(language: str, framework: str | None, port: int | None, extra: str | None) -> str:
+def build_prompt(language: str, framework: str | None, port: int | None, extra: str | None, context: str) -> str:
     lines = [
         f"Write a production-ready Dockerfile for a {language} application"
         + (f" using {framework}" if framework else "") + ".",
@@ -84,6 +101,9 @@ def build_prompt(language: str, framework: str | None, port: int | None, extra: 
         lines.append(f"- EXPOSE port {port}.")
     if extra:
         lines.append(f"- Additional requirements: {extra}")
+    if context:
+        lines.append("The project's build files are below; match their dependencies, entry points and versions.")
+        lines.append(context)
     lines.append("Respond with ONLY the Dockerfile contents. Brief # comments are fine; no prose outside the file.")
     return "\n".join(lines)
 
@@ -95,14 +115,17 @@ def extract_dockerfile(text: str) -> str:
 
 
 def generate(model: str, prompt: str) -> str:
-    response = ollama.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": "You are a senior DevOps engineer who writes secure, minimal Dockerfiles."},
-            {"role": "user", "content": prompt},
-        ],
-        options={"temperature": 0.2},
-    )
+    try:
+        response = ollama.chat(
+            model=model,
+            messages=[
+                {"role": "system", "content": "You are a senior DevOps engineer who writes secure, minimal Dockerfiles."},
+                {"role": "user", "content": prompt},
+            ],
+            options={"temperature": 0.2},
+        )
+    except ollama.ResponseError as exc:
+        sys.exit(f"Ollama error: {exc.error}")
     return extract_dockerfile(response.message.content)
 
 
@@ -141,7 +164,8 @@ def main() -> None:
 
     ensure_model(args.model)
     print(f"Generating Dockerfile for {language} with {args.model}...")
-    dockerfile = generate(args.model, build_prompt(language, args.framework, args.port, args.extra))
+    prompt = build_prompt(language, args.framework, args.port, args.extra, project_context(args.project_dir))
+    dockerfile = generate(args.model, prompt)
 
     if args.stdout:
         print(dockerfile)

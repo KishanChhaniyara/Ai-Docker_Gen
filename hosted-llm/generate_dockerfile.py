@@ -15,7 +15,6 @@ import re
 import sys
 from pathlib import Path
 
-import anthropic
 
 DEFAULT_MODEL = "claude-opus-5-5"
 
