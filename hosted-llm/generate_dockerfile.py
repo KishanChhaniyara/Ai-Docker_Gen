@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Generate Dockerfiles for multiple languages using a hosted Claude model (Anthropic API).
+"""Generate Dockerfiles for multiple languages using an LLM hosted on Azure AI Foundry.
 
-Requires ANTHROPIC_API_KEY in the environment.
+Works with any chat model deployed in Azure AI Foundry (GPT, Llama, Mistral, Phi, DeepSeek, ...).
+Requires in the environment:
+    AZURE_AI_ENDPOINT   e.g. https://<resource>.services.ai.azure.com/models
+    AZURE_AI_API_KEY    key for that resource
+    AZURE_AI_MODEL      deployment name (or pass --model)
 
 Examples:
     python generate_dockerfile.py --language python
@@ -11,12 +15,17 @@ Examples:
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
+from azure.ai.inference import ChatCompletionsClient
+from azure.ai.inference.models import SystemMessage, UserMessage
+from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import ClientAuthenticationError, HttpResponseError, ServiceRequestError
 
-DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_MODEL = os.environ.get("AZURE_AI_MODEL")
 
 # Per-language hints that steer the model toward idiomatic, production-ready images.
 LANGUAGES = {
@@ -100,32 +109,35 @@ def extract_dockerfile(text: str) -> str:
 
 
 def generate(model: str, prompt: str) -> str:
-    client = anthropic.Anthropic()
-    try:
-        # Server-side fallbacks re-run the request on another model if a safety classifier declines it.
-        response = client.beta.messages.create(
-            model=model,
-            max_tokens=16000,
-            system="You are a senior DevOps engineer who writes secure, minimal Dockerfiles.",
-            messages=[{"role": "user", "content": prompt}],
-            betas=["server-side-fallback-2026-07-01"],
-            extra_body={"fallbacks": "default"},
-        )
-    except anthropic.AuthenticationError:
-        sys.exit("Anthropic API key is missing or invalid. Set ANTHROPIC_API_KEY.")
-    except anthropic.RateLimitError:
-        sys.exit("Rate limited by the Anthropic API; try again shortly.")
-    except anthropic.APIStatusError as exc:
-        sys.exit(f"Anthropic API error {exc.status_code}: {exc.message}")
-    except anthropic.APIConnectionError as exc:
-        sys.exit(f"Could not reach the Anthropic API ({exc}).")
+    endpoint = os.environ.get("AZURE_AI_ENDPOINT")
+    api_key = os.environ.get("AZURE_AI_API_KEY")
+    if not endpoint or not api_key:
+        sys.exit("Set AZURE_AI_ENDPOINT and AZURE_AI_API_KEY.")
 
-    if response.stop_reason == "refusal":
-        sys.exit("The model declined to generate this Dockerfile.")
-    if response.stop_reason == "max_tokens":
+    client = ChatCompletionsClient(endpoint=endpoint, credential=AzureKeyCredential(api_key))
+    try:
+        response = client.complete(
+            model=model,
+            messages=[
+                SystemMessage("You are a senior DevOps engineer who writes secure, minimal Dockerfiles."),
+                UserMessage(prompt),
+            ],
+            temperature=0.2,
+            max_tokens=4000,
+        )
+    except ClientAuthenticationError:
+        sys.exit("Azure AI key is invalid. Check AZURE_AI_API_KEY.")
+    except HttpResponseError as exc:
+        sys.exit(f"Azure AI error {exc.status_code}: {exc.message}")
+    except ServiceRequestError as exc:
+        sys.exit(f"Could not reach Azure AI at {endpoint} ({exc}).")
+
+    choice = response.choices[0]
+    if choice.finish_reason == "content_filter":
+        sys.exit("Azure content filtering blocked this response.")
+    if choice.finish_reason == "length":
         sys.exit("The response was cut off before the Dockerfile was complete.")
-    text = "".join(block.text for block in response.content if block.type == "text")
-    return extract_dockerfile(text)
+    return extract_dockerfile(choice.message.content or "")
 
 
 def prompt_language() -> str:
@@ -139,17 +151,19 @@ def prompt_language() -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate a Dockerfile with a hosted Claude model.")
+    parser = argparse.ArgumentParser(description="Generate a Dockerfile with an Azure AI Foundry model.")
     parser.add_argument("-l", "--language", help=f"One of: {', '.join(LANGUAGES)} (others are attempted too)")
     parser.add_argument("-d", "--project-dir", type=Path, help="Project directory to auto-detect the language from")
     parser.add_argument("-f", "--framework", help="Framework, e.g. flask, django, express, spring-boot")
     parser.add_argument("-p", "--port", type=int, help="Port the app listens on")
     parser.add_argument("-e", "--extra", help="Extra free-form requirements for the Dockerfile")
-    parser.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"Claude model (default: {DEFAULT_MODEL})")
+    parser.add_argument("-m", "--model", default=DEFAULT_MODEL, help="Azure AI deployment name (default: $AZURE_AI_MODEL)")
     parser.add_argument("-o", "--output", type=Path, help="Output path (default: <project-dir>/Dockerfile or ./Dockerfile)")
     parser.add_argument("--stdout", action="store_true", help="Print the Dockerfile instead of writing a file")
     parser.add_argument("--force", action="store_true", help="Overwrite an existing Dockerfile without asking")
     args = parser.parse_args()
+    if not args.model:
+        parser.error("pass --model or set AZURE_AI_MODEL to your Azure AI deployment name")
 
     language = args.language.lower() if args.language else None
     if not language and args.project_dir:

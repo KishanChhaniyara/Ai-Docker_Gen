@@ -1,15 +1,18 @@
 # Dockerfile-gen
 
-Generate production-ready Dockerfiles with a **local LLM** — [Llama 3.2](https://ollama.com/library/llama3.2) running on [Ollama](https://ollama.com). No API keys, no cloud calls: your source code and build files never leave your machine.
+Generate production-ready Dockerfiles with an LLM. Two interchangeable backends share the same CLI:
+
+- **`local-llm/`** — [Llama 3.2](https://ollama.com/library/llama3.2) running locally on [Ollama](https://ollama.com). No API keys, no cloud calls: your build files never leave your machine.
+- **`hosted-llm/`** — any chat model deployed in [Azure AI Foundry](https://ai.azure.com) (GPT, Llama, Mistral, Phi, DeepSeek, ...), via the `azure-ai-inference` SDK. Better output quality from larger models.
 
 ## What it does
 
-`local-llm/generate_dockerfile.py` is a small CLI that:
+`generate_dockerfile.py` (in either folder) is a small CLI that:
 
 1. **Figures out the language** — from `--language`, by auto-detecting it in `--project-dir`, or by asking you interactively.
 2. **Reads your build files** — `requirements.txt`, `pyproject.toml`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`, `build.gradle`, `Gemfile`, `composer.json`, `*.csproj`, plus `package-lock.json`, `go.sum` and `.dockerignore`, so the Dockerfile matches your real dependencies and versions. Files over 8,000 characters are skipped.
 3. **Builds a prompt** with language-specific best practices and general hardening rules (see below).
-4. **Calls Llama 3.2 through Ollama** (temperature `0.2` for consistent output). If the model isn't installed yet, it is pulled automatically.
+4. **Calls the LLM** with temperature `0.2` for consistent output — Llama 3.2 through Ollama (pulled automatically if missing), or your Azure AI Foundry deployment.
 5. **Writes the `Dockerfile`** — stripping any markdown fences the model adds — to `<project-dir>/Dockerfile` (or `./Dockerfile`), asking before it overwrites an existing file.
 
 Supported languages: `python`, `node`, `java`, `go`, `rust`, `ruby`, `php`, `dotnet` (other languages are attempted with generic best practices).
@@ -19,10 +22,14 @@ Supported languages: `python`, `node`, `java`, `go`, `rust`, `ruby`, `php`, `dot
 ```
 .
 ├── local-llm/
-│   ├── generate_dockerfile.py   # the CLI
+│   ├── generate_dockerfile.py   # CLI using Ollama + Llama 3.2
 │   └── requirements.txt         # ollama Python client
+├── hosted-llm/
+│   ├── generate_dockerfile.py   # CLI using Azure AI Foundry models
+│   └── requirements.txt         # azure-ai-inference SDK
 └── .github/workflows/
-    └── generate-dockerfile.yml  # run the generator from GitHub Actions
+    ├── generate-dockerfile.yml        # GitHub Actions: local-llm (Ollama on the runner)
+    └── generate-dockerfile-azure.yml  # GitHub Actions: hosted-llm (Azure AI)
 ```
 
 ## How to run it
@@ -73,15 +80,44 @@ python local-llm/generate_dockerfile.py
 | `--stdout` | Print instead of writing a file |
 | `--force` | Overwrite an existing Dockerfile without asking |
 
+### Using Azure AI Foundry instead (`hosted-llm/`)
+
+1. In [Azure AI Foundry](https://ai.azure.com), deploy a chat model (e.g. `gpt-4o`, `Llama-3.3-70B-Instruct`, `Mistral-Large`).
+2. Copy the resource's **Azure AI model inference endpoint** and **key**.
+3. Run:
+
+```bash
+pip install -r hosted-llm/requirements.txt
+
+export AZURE_AI_ENDPOINT="https://<resource>.services.ai.azure.com/models"
+export AZURE_AI_API_KEY="<key>"
+export AZURE_AI_MODEL="gpt-4o"        # your deployment name (or pass --model)
+
+python hosted-llm/generate_dockerfile.py --project-dir ./my-app
+```
+
+All options in the table above work the same; `--model` takes an Azure deployment name.
+
 ### Run it from GitHub Actions
 
 The **Generate Dockerfile** workflow (`.github/workflows/generate-dockerfile.yml`) can be started from the repository's **Actions** tab → **Run workflow**. It installs Ollama on the runner, caches the model between runs, generates a Dockerfile for the repository, and shows the result in the job summary. Inputs: language (or `auto`), port, extra requirements and model.
+
+The **Generate Dockerfile (Azure AI)** workflow (`.github/workflows/generate-dockerfile-azure.yml`) does the same with `hosted-llm/`. Set it up under **Settings → Secrets and variables → Actions**:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `AZURE_AI_ENDPOINT` | Secret | `https://<resource>.services.ai.azure.com/models` |
+| `AZURE_AI_API_KEY` | Secret | Your Azure AI key |
+| `AZURE_AI_MODEL` | Variable | Default deployment name (can be overridden by the `model` input) |
+
+The secrets are exposed only to the generation step, never to checkout or dependency installation.
 
 ## Security features
 
 **In the tool itself**
 
-- **Fully local inference** — the prompt (including your build files) is sent only to Ollama on `localhost`. No third-party API, no API keys or secrets to manage.
+- **Fully local inference (`local-llm`)** — the prompt (including your build files) is sent only to Ollama on `localhost`. No third-party API, no API keys or secrets to manage.
+- **Secrets from the environment (`hosted-llm`)** — the Azure endpoint and key are read from environment variables, never hard-coded or written to disk; traffic goes over HTTPS to your own Azure resource, and Azure content-filter blocks are reported instead of silently producing a partial file.
 - **Limited file access** — only the known manifest/build files listed above are read; application source code, `.env` files and other secrets are never sent to the model.
 - **Size cap on context** — files over 8,000 characters (e.g. large lockfiles) are skipped.
 - **No accidental overwrites** — an existing Dockerfile is only replaced after confirmation, or with `--force`.

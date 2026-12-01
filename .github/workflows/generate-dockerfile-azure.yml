@@ -1,0 +1,77 @@
+name: Generate Dockerfile (Azure AI)
+
+# Run manually from the Actions tab: "Run workflow" asks for the inputs below.
+# Requires repository secrets AZURE_AI_ENDPOINT and AZURE_AI_API_KEY, and either the
+# `model` input or a repository variable AZURE_AI_MODEL naming your deployment.
+on:
+  workflow_dispatch:
+    inputs:
+      language:
+        description: "Language (auto = detect from project)"
+        type: choice
+        default: auto
+        options: [auto, python, node, java, go, rust, ruby, php, dotnet]
+      port:
+        description: "Port the app listens on (optional)"
+        type: string
+        required: false
+      extra:
+        description: "Extra requirements (optional, free text)"
+        type: string
+        required: false
+      model:
+        description: "Azure AI deployment name (blank = vars.AZURE_AI_MODEL)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Inputs go through env vars, never interpolated straight into shell code.
+    env:
+      PROJECT_DIR: "."
+      LANGUAGE: ${{ inputs.language }}
+      PORT: ${{ inputs.port }}
+      EXTRA: ${{ inputs.extra }}
+      AZURE_AI_MODEL: ${{ inputs.model || vars.AZURE_AI_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: hosted-llm/requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r hosted-llm/requirements.txt
+
+      - name: Generate Dockerfile
+        # Secrets are exposed only to this step.
+        env:
+          AZURE_AI_ENDPOINT: ${{ secrets.AZURE_AI_ENDPOINT }}
+          AZURE_AI_API_KEY: ${{ secrets.AZURE_AI_API_KEY }}
+        run: |
+          [ -n "$AZURE_AI_ENDPOINT" ] && [ -n "$AZURE_AI_API_KEY" ] || { echo "::error::Set the AZURE_AI_ENDPOINT and AZURE_AI_API_KEY repository secrets"; exit 1; }
+          [ -n "$AZURE_AI_MODEL" ] || { echo "::error::Pass the model input or set the AZURE_AI_MODEL repository variable"; exit 1; }
+          [[ "$PORT" =~ ^[0-9]*$ ]] || { echo "::error::port must be a number"; exit 1; }
+          args=(--project-dir "$PROJECT_DIR" --force)
+          [ "$LANGUAGE" != "auto" ] && args+=(--language "$LANGUAGE")
+          [ -n "$PORT" ] && args+=(--port "$PORT")
+          [ -n "$EXTRA" ] && args+=(--extra "$EXTRA")
+          python hosted-llm/generate_dockerfile.py "${args[@]}" < /dev/null
+
+      - name: Show Dockerfile
+        run: |
+          echo "===== Generated Dockerfile ====="
+          cat "$PROJECT_DIR/Dockerfile"
+          {
+            echo "## Generated Dockerfile (Azure AI deployment \`$AZURE_AI_MODEL\`)"
+            echo '```dockerfile'
+            cat "$PROJECT_DIR/Dockerfile"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

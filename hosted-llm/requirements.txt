@@ -1,1 +1,1 @@
-anthropic>=1.0
+azure-ai-inference>=1.0.0b9
